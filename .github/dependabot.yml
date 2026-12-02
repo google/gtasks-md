@@ -9,8 +9,7 @@ updates:
   cooldown:
     default-days: 7
   schedule:
-    interval: weekly
-    day: monday
+    interval: monthly
     time: '03:00'
     timezone: Etc/UTC
 - package-ecosystem: github-actions
