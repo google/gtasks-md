@@ -42,7 +42,11 @@ class FakeBatchRequest:
 
     def execute(self):
         for request, callback in self._items:
-            callback("", request.execute(), None)
+            try:
+                response, exception = request.execute(), None
+            except RuntimeError as e:
+                response, exception = None, e
+            callback("", response, exception)
 
 
 class FakeTaskListsResource:
@@ -87,6 +91,7 @@ class FakeServer:
         self.children = defaultdict(list)
         # Optional hook invoked at the start of every insert_task_list call.
         self.on_task_list_insert = None
+        self.failing_task_titles = set()
 
     def insert_task_list(self, body):
         if self.on_task_list_insert:
@@ -102,6 +107,8 @@ class FakeServer:
             return {}
 
     def insert_task(self, tasklist, body):
+        if body["title"] in self.failing_task_titles:
+            raise RuntimeError(f"insert of {body['title']} failed")
         with self._lock:
             id = f"t{next(self._ids)}"
             self.tasks[id] = {
@@ -336,6 +343,30 @@ class TestReconcile(unittest.TestCase):
         self.reconcile([], new_task_lists)
 
         self.assertEqual(self.server.snapshot(), new_task_lists)
+
+    def test_failed_insert_does_not_abort_reconcile(self):
+        self.server.failing_task_titles = {"Task 2"}
+        new_task_lists = [
+            create_task_list(
+                "Task List 1",
+                create_task("Task 1"),
+                create_task("Task 2"),
+                create_task("Task 3"),
+            )
+        ]
+
+        with self.assertLogs("gtasks_md.googleapi", "ERROR") as logs:
+            self.reconcile([], new_task_lists)
+
+        expected = [
+            create_task_list(
+                "Task List 1",
+                create_task("Task 1"),
+                Task("", "Task 3", "", 1, TaskStatus.PENDING, []),
+            )
+        ]
+        self.assertEqual(self.server.snapshot(), expected)
+        self.assertIn("insert of Task 2 failed", logs.output[0])
 
 
 def create_task(

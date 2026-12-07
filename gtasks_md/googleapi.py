@@ -124,7 +124,7 @@ class GoogleApiService:
             # that were completed and hidden (cleared) by the Google Tasks
             # app, and their ordering is cosmetic anyway as the app shows
             # completed tasks sorted by completion date.
-            incompleted_tasks = [t for t in updated_tasks if not t.completed()]
+            incompleted_tasks = [t for t in updated_tasks if t.id and not t.completed()]
             fix_task_order(task_list_id, incompleted_tasks, parent_task_id)
             return updated_tasks
 
@@ -142,7 +142,8 @@ class GoogleApiService:
             def insert_callback(task, idx):
                 def callback(_, response, exception):
                     if exception:
-                        logger.error(f"Failed to insert task {task.title}")
+                        logger.error(f"Failed to insert task {task.title}: {exception}")
+                        return
 
                     task_id = response["id"]
                     new_tasks[idx].id = task_id  # Needed for fix_task_order
