@@ -20,6 +20,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Literal
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -344,9 +345,10 @@ class GoogleApiService:
 
         This function will try to read existing token from
         $XDG_CACHE_HOME/gtasks-md directory for the selected user. If file with
-        the token doesn't exist, it will try creating a new one after reading
-        credentials from $XDG_DATA_HOME/gtasks-md. If there are no credentials
-        the process will simply fail.
+        the token doesn't exist or its refresh token is no longer accepted, it
+        will try creating a new one after reading credentials from
+        $XDG_DATA_HOME/gtasks-md. If there are no credentials the process will
+        simply fail.
         """
         creds = None
         config_dir = Path(xdg_data_home()) / "gtasks-md" / self.user
@@ -361,8 +363,18 @@ class GoogleApiService:
         # If there are no (valid) credentials available, let the user log in.
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
+                try:
+                    creds.refresh(Request())
+                except RefreshError as e:
+                    if e.retryable:
+                        raise
+                    # The refresh token has expired or been revoked.
+                    logger.warning(f"Failed to refresh token, reauthorizing: {e}")
+                    creds = None
             else:
+                creds = None
+
+            if not creds:
                 flow = InstalledAppFlow.from_client_secrets_file(
                     str(credentials_file), SCOPES
                 )
