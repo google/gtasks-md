@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
+import tempfile
 import threading
 import unittest
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from itertools import count
+from pathlib import Path
+from unittest import mock
+
+from google.auth.exceptions import RefreshError, TransportError
+from google.oauth2.credentials import Credentials
 
 from gtasks_md.googleapi import GoogleApiService
 from gtasks_md.tasks import Task, TaskList, TaskStatus
@@ -185,6 +193,90 @@ class FakeGoogleApiService(GoogleApiService):
         return FakeBatchRequest()
 
 
+class TestGetCredentials(unittest.TestCase):
+    def setUp(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        self.token_file = Path(tmp_dir.name) / "gtasks-md" / "test" / "token.json"
+        self.token_file.parent.mkdir(parents=True)
+
+        self.start_patch(
+            mock.patch.dict(
+                "os.environ",
+                {"XDG_CACHE_HOME": tmp_dir.name, "XDG_DATA_HOME": tmp_dir.name},
+            )
+        )
+        self.refresh = self.start_patch(
+            mock.patch.object(Credentials, "refresh", autospec=True)
+        )
+        flow = self.start_patch(mock.patch("gtasks_md.googleapi.InstalledAppFlow"))
+        self.run_auth_flow = flow.from_client_secrets_file.return_value.run_local_server
+        self.run_auth_flow.return_value = create_credentials("new")
+        self.service = GoogleApiService("test", None, None, None)
+
+    def start_patch(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def save_token(self, expires_in: timedelta):
+        credentials = create_credentials("old", expires_in)
+        self.token_file.write_text(credentials.to_json(), encoding="utf-8")
+
+    def saved_token(self) -> str:
+        return json.loads(self.token_file.read_text(encoding="utf-8"))["token"]
+
+    def test_valid_token_is_reused(self):
+        self.save_token(timedelta(hours=1))
+
+        credentials = self.service.get_credentials()
+
+        self.assertEqual("old", credentials.token)
+        self.assertEqual("old", self.saved_token())
+        self.refresh.assert_not_called()
+        self.run_auth_flow.assert_not_called()
+
+    def test_expired_token_is_refreshed(self):
+        def refresh(credentials, request):
+            del request
+            credentials.token = "refreshed"
+
+        self.save_token(timedelta(hours=-1))
+        self.refresh.side_effect = refresh
+
+        credentials = self.service.get_credentials()
+
+        self.assertEqual("refreshed", credentials.token)
+        self.assertEqual("refreshed", self.saved_token())
+        self.run_auth_flow.assert_not_called()
+
+    def test_rejected_refresh_token_starts_auth_flow(self):
+        self.save_token(timedelta(hours=-1))
+        self.refresh.side_effect = RefreshError("invalid_grant: Bad Request")
+
+        with self.assertLogs("gtasks_md.googleapi", "WARNING"):
+            credentials = self.service.get_credentials()
+
+        self.assertEqual("new", credentials.token)
+        self.assertEqual("new", self.saved_token())
+        self.run_auth_flow.assert_called_once()
+
+    def test_transient_refresh_failure_keeps_saved_token(self):
+        self.save_token(timedelta(hours=-1))
+
+        for error in (
+            TransportError("connection failed"),
+            RefreshError("server_error", retryable=True),
+        ):
+            with self.subTest(error=error):
+                self.refresh.side_effect = error
+
+                with self.assertRaises(type(error)):
+                    self.service.get_credentials()
+
+                self.assertEqual("old", self.saved_token())
+                self.run_auth_flow.assert_not_called()
+
+
 class TestReconcile(unittest.TestCase):
     def setUp(self):
         self.server = FakeServer()
@@ -349,6 +441,18 @@ def create_task(
 
 def create_task_list(title: str, *tasks: Task) -> TaskList:
     return TaskList("", title, list(tasks))
+
+
+def create_credentials(
+    token: str, expires_in: timedelta = timedelta(hours=1)
+) -> Credentials:
+    return Credentials(
+        token=token,
+        refresh_token="refresh-token",
+        client_id="client-id",
+        client_secret="client-secret",
+        expiry=datetime.now(UTC).replace(tzinfo=None) + expires_in,
+    )
 
 
 if __name__ == "__main__":
